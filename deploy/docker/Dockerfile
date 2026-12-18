@@ -129,7 +129,12 @@ RUN set -eux; \
     dsh --profile web --dump-config > /tmp/web-tree.txt; \
     grep -q 'chrome-driverless' /tmp/web-tree.txt; \
     cat /tmp/web-tree.txt | grep -A3 -i 'chrome-driverless' | head -8; \
-    rm -f /tmp/web-tree.txt
+    rm -f /tmp/web-tree.txt; \
+    # Stamp the baked profile: entrypoint.sh only overwrites the volume's profile
+    # when this changes, so plugins installed at runtime in the pod survive boots.
+    node -e "console.log(require('node:crypto').createHash('sha256').update(process.argv[1]).digest('hex').slice(0,16))" \
+        "$(dsh --version)-${CHROME_PLUGIN_SPEC}" > "$DSH_HOME/.profile-version"; \
+    cat "$DSH_HOME/.profile-version"
 
 # ---------------------------------------------------------------------------
 # Login shells (`bash -lc`, which agent tools love to spawn) start from

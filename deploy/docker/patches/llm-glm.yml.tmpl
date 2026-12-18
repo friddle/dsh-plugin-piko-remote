@@ -1,0 +1,25 @@
+# Extra LLM providers for this deployment.
+#
+# `llm-pi-ai` is already part of the web profile; this overlay only fills in its
+# `providers` map. The API key is NOT here — `apiKeyEnv: GLM_API_KEY` points at a
+# container env var fed from Secret `<app>-glm` (see deploy/apply.sh), so rotating
+# the key is a Secret change plus a rollout, never an image rebuild.
+#
+# Selection is per session in the UI: this adds GLM as a selectable provider and
+# leaves the default (`agent-default-model` = deepseek-official/deepseek-flash)
+# alone.
+- id: llm-pi-ai
+  config:
+    providers:
+      glm:
+        displayName: 智谱 GLM
+        apiKeyEnv: GLM_API_KEY
+        api: openai-completions
+        baseURL: https://open.bigmodel.cn/api/paas/v4
+        models:
+          - id: glm-5.3-flash
+            name: GLM-5.3-Flash
+            contextWindow: 131072
+          - id: glm-4-flash
+            name: GLM-4-Flash
+            contextWindow: 131072

@@ -68,8 +68,19 @@ spec:
             # this cluster (no docker socket in the pod, manageContainer=false).
             - name: DSH_CHROME_BASE_URL
               value: http://chrome-driverless-mp2.management.svc.cluster.local
+            # 智谱 GLM key for the `glm` provider in patches/llm-glm.yml.tmpl
+            # (llm-pi-ai reads it via apiKeyEnv: GLM_API_KEY).
+            - name: GLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: dsh-bi-interface-glm
+                  key: api-key
             - name: DSH_CONFIG_DIR
               value: /etc/dsh-credentials
+            # Read the plugin/LLM overlays from the mounted ConfigMap instead of
+            # the copies baked into the image (see the patches volume below).
+            - name: PATCH_DIR
+              value: /etc/dsh/patches
             - name: WORKSPACE_DIR
               value: /root/data/project
             - name: KUBECONFIG
@@ -95,6 +106,12 @@ spec:
             # restarts, otherwise open tabs lose their session.
             - name: dsh-home
               mountPath: /opt/dsh-home
+            # Plugin/LLM config lives HERE, not in the image: changing a provider,
+            # model, key or the chrome URL is a ConfigMap edit + rollout — no
+            # rebuild. (PATCH_DIR points the entrypoint at it.)
+            - name: patches
+              mountPath: /etc/dsh/patches
+              readOnly: true
           startupProbe:
             httpGet:
               path: /__healthz
@@ -134,6 +151,12 @@ spec:
           secret:
             secretName: dsh-bi-interface-dsh-credentials
             defaultMode: 0600
+        # Config overlay source (see deploy/apply.sh). optional: the image's own
+        # baked copies still work as a fallback if the ConfigMap is missing.
+        - name: patches
+          configMap:
+            name: dsh-bi-interface-patches
+            optional: true
         # The cluster has no StorageClass, so persistence comes from the node's
         # own disk instead. /root/data/project is created by deploy/apply.sh
         # (over ssh on the bi host). type: Directory makes a missing directory a

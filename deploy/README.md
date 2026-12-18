@@ -336,6 +336,52 @@ kubectl -n management exec deploy/dsh-bi-interface -- ssh -o BatchMode=yes -T gi
 要换 key：改 `~/.ssh/id_ed25519` 后重跑 `apply.sh`（会重建 `-ssh` Secret），
 再 `kubectl rollout restart deploy/dsh-bi-interface`。
 
+## 改配置要不要重新打包？——不要
+
+分三层，**只有第三层需要打包**：
+
+| 改什么 | 怎么改 | 要打包吗 |
+| --- | --- | --- |
+| **插件/模型配置**：加 provider、换模型、默认模型、chrome 服务地址、超时 | 改 ConfigMap `dsh-bi-interface-patches`（源头是 `deploy/docker/patches/*.yml.tmpl`）→ `./deploy/apply.sh` 或 `kubectl edit cm` + `kubectl rollout restart` | **不要** |
+| **密钥**：GLM key、登录 token、DEEPSEEK key | 改 Secret（`GLM_API_KEY=... ./deploy/apply.sh`，或 `kubectl create secret ... --dry-run | kubectl apply`）+ rollout | **不要** |
+| **插件包（代码）** | ① 运行时装：`kubectl exec … -- dsh plugin --profile web add <spec>`（落在持久卷，重启保留，见下）② 或烤进镜像 | 不要（①）/ 要（②，只在要给全新部署也带上时） |
+| **基础镜像**：工具链、dsh 版本、预装默认 | 重新 build + push | **要**（去 `10.10.32.20`，见下） |
+
+ConfigMap 为什么能生效：entrypoint 用 `--patch` 把 `/etc/dsh/patches/*.yml(.tmpl)` 交给 dsh
+（`PATCH_DIR` 指向挂载目录），改完 ConfigMap 重启 Pod 即可，镜像是 0.6.1 也没关系。
+
+### 打包机：`10.10.32.20`（sybran）
+
+已验证可用：docker 29.1.3 **原生 linux/amd64**（不用 qemu）、buildx 0.20.1、
+`docker login registrylan.service.code27.cn` 成功、Docker Hub 拉不动要走 `docker.m.daocloud.io`。
+
+```bash
+# 从本机把仓库同步过去（一次性）
+rsync -a --exclude .git --exclude node_modules --exclude .probe \
+  ./ sybran@10.10.32.20:~/dsh-plugin-piko-remote/
+
+# 在那台机器上构建并推送（sudo 需要密码）
+ssh sybran@10.10.32.20
+cd ~/dsh-plugin-piko-remote
+sudo docker login registrylan.service.code27.cn -u friddle -p '<registry密码>'
+sudo env NODE_IMAGE=docker.m.daocloud.io/library/node:24-bookworm \
+     TAG=0.7.0 PUSH=1 ./deploy/build.sh
+# 注意：build.sh 里的 docker build 命令前面要加 sudo（或在构建机上把 sybran 加进 docker 组）
+```
+
+### 运行时装插件（不打包）
+
+`profiles/` 平时不被启动脚本覆盖 —— entrypoint 只在**镜像里的 `.profile-version` 戳变了**
+（即插件集合/dsh 版本变了）时才把镜像 profile 同步进持久卷。所以：
+
+```bash
+kubectl -n management exec deploy/dsh-bi-interface -- \
+  dsh plugin --profile web add github:friddle/某个插件
+kubectl -n management rollout restart deploy/dsh-bi-interface     # 生效
+```
+
+（`rsync -a` 不带 `--delete`，运行时装的包不会被删；镜像戳一变则以镜像为准，这是有意的、可预测的。）
+
 ## 插件：chrome-driverless（浏览器自动化）
 
 镜像里**预装了** `dsh-plugin-chrome-driverless`（构建期 `dsh plugin --profile web add
@@ -376,6 +422,18 @@ $K exec deploy/dsh-bi-interface -- bash -lc 'dsh --profile web --patch /tmp/dsh-
 $K exec deploy/dsh-bi-interface -- bash -lc 'B=http://chrome-driverless-mp2.management.svc.cluster.local; \
   curl -s -X POST "$B/mcp" -H "content-type: application/json" -d "{\"method\":\"pw/navigate\",\"params\":{\"url\":\"https://example.com\"}}" | head -c 160'
 ```
+
+### 同法配置的 LLM provider：智谱 GLM
+
+`deploy/docker/patches/llm-glm.yml.tmpl` 给 `llm-pi-ai` 行加了 `glm` 路由
+（`https://open.bigmodel.cn/api/paas/v4`，模型 `glm-5.3-flash` / `glm-4-flash`），
+key 由 Secret `dsh-bi-interface-glm` → 环境变量 `GLM_API_KEY` 提供（`apiKeyEnv: GLM_API_KEY`）。
+
+- 换 key：`GLM_API_KEY='...' ./deploy/apply.sh` 然后 rollout（**不用打包**）。
+- 切模型：界面里选（默认仍是 `deepseek-official/deepseek-flash`）；要让新会话默认走 GLM，
+  在 ConfigMap 里加一条 `- id: agent-default-model` + `config: {provider: glm, model: glm-5.3-flash}`。
+- 实测：Pod 内用该环境变量直调 `glm-5.3-flash` → `200`（~2.5s，带 `reasoning_content`）；
+  `glm-4.5-flash` 当时是 `429 该模型当前访问量过大`，所以没配它。
 
 ⚠️ **工具要新建会话才可见**：会话的工具目录在会话创建时就定下来了，老会话里没有
 `browser_*`（这是 DSH 的行为，不是插件问题）。**新建一个会话**，让它「打开 example.com

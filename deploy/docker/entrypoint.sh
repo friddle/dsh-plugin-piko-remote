@@ -26,6 +26,7 @@ DSH_TRUSTED_HOST="${DSH_TRUSTED_HOST:-}"
 DSH_PROXY_BIND="${DSH_PROXY_BIND:-0.0.0.0}"
 DSH_LOG="${DSH_LOG:-/tmp/dsh-web.log}"
 PATCH_DIR="${PATCH_DIR:-/opt/dsh/patches}"
+PATCH_MOUNT_DIR="${PATCH_MOUNT_DIR:-/etc/dsh/patches}"
 PATCH_RENDER_DIR="${PATCH_RENDER_DIR:-/tmp/dsh-patches}"
 export DSH_HOME DSH_PORT DSH_PROXY_PORT DSH_PROXY_BIND
 
@@ -38,15 +39,25 @@ export DSH_HOME DSH_PORT DSH_PROXY_PORT DSH_PROXY_BIND
 DSH_SEED_DIR="${DSH_SEED_DIR:-/root/.dsh}"
 if [[ "$DSH_HOME" != "$DSH_SEED_DIR" ]]; then
 	mkdir -p "$DSH_HOME"
-	# profiles/ is IMAGE-owned (plugins are installed at build time), so it is
-	# re-synced from the image on every boot — otherwise an existing volume would
-	# permanently shadow newer images and image upgrades would never arrive.
-	# sessions/ storages/ and the credential files stay volume-owned: never
-	# deleted here.
+	# profiles/ is IMAGE-owned (plugin packages are installed at build time), but it
+	# is only re-synced when the image actually ships a different profile (stamp
+	# file below). That keeps two things true at once:
+	#   * a new image's plugins/upgrades reach an existing volume;
+	#   * a plugin installed into the volume at runtime (`dsh plugin add` inside the
+	#     pod) survives restarts instead of being overwritten on every boot.
+	# No --delete: files added at runtime are user state.
+	# sessions/ storages/ and the credential files stay volume-owned.
 	if [[ -d "$DSH_SEED_DIR/profiles" ]]; then
 		mkdir -p "$DSH_HOME/profiles"
-		rsync -a --delete "$DSH_SEED_DIR/profiles/" "$DSH_HOME/profiles/"
-		echo "[entrypoint] synced the image profile into $DSH_HOME/profiles"
+		image_stamp="$(cat "$DSH_SEED_DIR/.profile-version" 2>/dev/null || echo none)"
+		volume_stamp="$(cat "$DSH_HOME/.profile-version" 2>/dev/null || echo none)"
+		if [[ "$image_stamp" != "$volume_stamp" ]]; then
+			rsync -a "$DSH_SEED_DIR/profiles/" "$DSH_HOME/profiles/"
+			printf '%s\n' "$image_stamp" >"$DSH_HOME/.profile-version"
+			echo "[entrypoint] profile refreshed from the image (stamp $volume_stamp -> $image_stamp)"
+		else
+			echo "[entrypoint] profile kept (image stamp unchanged: $image_stamp)"
+		fi
 	fi
 fi
 
@@ -86,18 +97,37 @@ if [[ -n "$DSH_TRUSTED_HOST" ]]; then
 	done
 fi
 
-# Render the baked patch overlays (plugin config). The chrome-driverless service
-# is the one running in this cluster; manageContainer must stay off (no docker).
+# Plugin/LLM configuration comes from a MOUNTED ConfigMap (PATCH_MOUNT_DIR), so a
+# config change is "edit the ConfigMap + rollout" — never an image rebuild. The
+# baked copies in $PATCH_DIR are only the fallback for a standalone container.
 DSH_CHROME_BASE_URL="${DSH_CHROME_BASE_URL:-http://chrome-driverless-mp2.management.svc.cluster.local}"
-if [[ -d "$PATCH_DIR" ]]; then
+patch_source=""
+for candidate in "$PATCH_MOUNT_DIR" "$PATCH_DIR"; do
+	if [[ -d "$candidate" ]] && compgen -G "$candidate/*" >/dev/null; then
+		patch_source="$candidate"
+		break
+	fi
+done
+if [[ -n "$patch_source" ]]; then
 	mkdir -p "$PATCH_RENDER_DIR"
-	for template in "$PATCH_DIR"/*.yml.tmpl; do
-		[[ -e "$template" ]] || continue
-		rendered="$PATCH_RENDER_DIR/$(basename "${template%.tmpl}")"
-		sed "s|@DSH_CHROME_BASE_URL@|${DSH_CHROME_BASE_URL}|g" "$template" >"$rendered"
-		launcher_args+=(--patch "$rendered")
-		echo "[entrypoint] patch $(basename "$rendered") (chrome baseUrl=${DSH_CHROME_BASE_URL})"
-	done
+	while IFS= read -r file; do
+		name="$(basename "$file")"
+		case "$name" in
+			*.yml | *.yaml)
+				cp -f "$file" "$PATCH_RENDER_DIR/$name"
+				launcher_args+=(--patch "$PATCH_RENDER_DIR/$name")
+				echo "[entrypoint] patch $name (from $patch_source)"
+				;;
+			*.yml.tmpl | *.yaml.tmpl)
+				out="$PATCH_RENDER_DIR/${name%.tmpl}"
+				sed "s|@DSH_CHROME_BASE_URL@|${DSH_CHROME_BASE_URL}|g" "$file" >"$out"
+				launcher_args+=(--patch "$out")
+				echo "[entrypoint] patch ${name%.tmpl} (rendered from $patch_source/$name)"
+				;;
+		esac
+	done < <(find "$patch_source" -maxdepth 1 -type f 2>/dev/null | sort)
+else
+	echo "[entrypoint] warning: no patch overlays in $PATCH_MOUNT_DIR or $PATCH_DIR" >&2
 fi
 
 echo "[entrypoint] starting: dsh ${launcher_args[*]} ${app_args[*]}"

@@ -155,6 +155,29 @@ kubectl -n "$NS" create secret generic "$APP-auth" \
 	--from-literal=token="$AUTH_TOKEN" \
 	--dry-run=client -o yaml | apply_from_stdin
 
+# 智谱 GLM key for the `glm` provider (patches/llm-glm.yml.tmpl reads it through
+# apiKeyEnv: GLM_API_KEY). Optional to set, but the Deployment references the
+# Secret, so it must exist one way or the other.
+if [[ -n "${GLM_API_KEY:-}" ]]; then
+	echo "==> secret/$APP-glm (rotate)"
+	printf '%s' "$GLM_API_KEY" | kubectl -n "$NS" create secret generic "$APP-glm" \
+		--from-file=api-key=/dev/stdin --dry-run=client -o yaml | apply_from_stdin
+elif kubectl -n "$NS" get secret "$APP-glm" >/dev/null 2>&1; then
+	echo "==> secret/$APP-glm kept (set GLM_API_KEY=... to rotate)"
+else
+	echo "!! secret/$APP-glm is missing and GLM_API_KEY is unset — the Deployment mounts it" >&2
+	exit 1
+fi
+
+# Plugin/LLM overlays live in a ConfigMap, NOT in the image: this is what makes
+# "add a provider / change a model / point at another chrome service" a
+# `kubectl apply` + rollout instead of an image rebuild. Editing the ConfigMap by
+# hand and rolling the Deployment has the same effect.
+echo "==> configmap/$APP-patches"
+kubectl -n "$NS" create configmap "$APP-patches" \
+	--from-file="$HERE/docker/patches" \
+	--dry-run=client -o yaml | apply_from_stdin
+
 echo "==> applying manifests"
 if [[ "$DRY_RUN" == "1" ]]; then
 	kubectl -n "$NS" apply --dry-run=client \
